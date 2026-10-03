@@ -1,0 +1,213 @@
+# HiBid's own LotSearch query, lifted verbatim from its PWA bundle
+# (cdn.hibid.com/cdn/pwa/1.24.1/main.*.js) together with the two fragments it
+# spreads. If HiBid renames a field this fails loudly with a GraphQL error
+# rather than silently returning nothing; re-extract it from the bundle then.
+query LotSearch($auctionId: Int = null, $pageNumber: Int!, $pageLength: Int!, $category: CategoryId = null, $searchText: String = null, $zip: String = null, $miles: Int = null, $shippingOffered: Boolean = false, $countryName: String = null, $state: String = null, $status: AuctionLotStatus = null, $sortOrder: EventItemSortOrder = null, $filter: AuctionLotFilter = null, $isArchive: Boolean = false, $dateStart: DateTime, $dateEnd: DateTime, $countAsView: Boolean = true, $hideGoogle: Boolean = false, $eventItemIds: [Int!] = null) {
+  lotSearch(
+    input: {auctionId: $auctionId, category: $category, searchText: $searchText, zip: $zip, miles: $miles, shippingOffered: $shippingOffered, countryName: $countryName, state: $state, status: $status, sortOrder: $sortOrder, filter: $filter, isArchive: $isArchive, dateStart: $dateStart, dateEnd: $dateEnd, countAsView: $countAsView, hideGoogle: $hideGoogle, eventItemIds: $eventItemIds}
+    pageNumber: $pageNumber
+    pageLength: $pageLength
+    sortDirection: DESC
+  ) {
+    pagedResults {
+      pageLength
+      pageNumber
+      totalCount
+      filteredCount
+      results {
+        auction {
+          ...auctionMinimum
+        }
+        bidAmount
+        bidList
+        bidQuantity
+        description
+        estimate
+        featuredPicture {
+          description
+          fullSizeLocation
+          height
+          hdThumbnailLocation
+          thumbnailLocation
+          width
+        }
+        forceLiveCatalog
+        fr8StarUrl
+        hideLeadWithDescription
+        id
+        itemId
+        lead
+        links {
+          description
+          id
+          type
+          url
+          videoId
+        }
+        linkTypes
+        lotNumber
+        lotState {
+          bidCount
+          biddingExtended
+          bidMax
+          bidMaxTotal
+          buyerBidStatus
+          buyerHighBid
+          buyerHighBidTotal
+          buyNow
+          choiceType
+          highBid
+          highBuyerId
+          isArchived
+          isClosed
+          isHidden
+          isLive
+          isNotYetLive
+          isOnLiveCatalog
+          isPosted
+          isPublicHidden
+          isRegistered
+          isWatching
+          linkedSoftClose
+          mayHaveWonStatus
+          minBid
+          priceRealized
+          priceRealizedMessage
+          priceRealizedPerEach
+          productStatus
+          productUrl
+          quantitySold
+          reserveSatisfied
+          sealed
+          showBidStatus
+          showReserveStatus
+          softCloseMinutes
+          softCloseSeconds
+          status
+          timeLeft
+          timeLeftLead
+          timeLeftSeconds
+          timeLeftTitle
+          timeLeftWithLimboSeconds
+          timeLeftWithLimboSeconds
+          watchNotes
+        }
+        pictureCount
+        quantity
+        ringNumber
+        rv
+        shippingOffered
+        simulcastStatus
+        site {
+          domain
+          fr8StarUrl
+          isDomainRequest
+          isExtraWWWRequest
+          siteType
+          subdomain
+        }
+        distanceMiles
+      }
+    }
+  }
+}
+    
+fragment auctionMinimum on Auction {
+  id
+  altBiddingUrl
+  altBiddingUrlCaption
+  amexAccepted
+  discoverAccepted
+  mastercardAccepted
+  visaAccepted
+  regType
+  holdAmount
+  auctioneer {
+    ...auctioneer
+  }
+  auctionOptions {
+    bidding
+    altBidding
+    catalog
+    liveCatalog
+    shippingType
+    preview
+    registration
+    webcast
+    useLotNumber
+    useSaleOrder
+  }
+  auctionState {
+    auctionStatus
+    bidCardNumber
+    isRegistered
+    openLotCount
+    timeToOpen
+  }
+  bidAmountType
+  bidIncrements {
+    minBidIncrement
+    upToAmount
+  }
+  bidOpenDateTime
+  bidCloseDateTime
+  bidType
+  buyerPremium
+  buyerPremiumRate
+  checkoutDateInfo
+  previewDateInfo
+  currencyAbbreviation
+  description
+  eventAddress
+  eventCity
+  eventDateBegin
+  eventDateEnd
+  eventDateInfo
+  eventName
+  eventState
+  eventZip
+  featuredPicture {
+    description
+    fullSizeLocation
+    height
+    hdThumbnailLocation
+    thumbnailLocation
+    width
+  }
+  links {
+    description
+    id
+    type
+    url
+    videoId
+  }
+  lotCount
+  showBuyerPremium
+  audioVideoChatInfo {
+    aVCEnabled
+    blockChat
+  }
+  hidden
+  sourceType
+  distanceMiles
+}
+    
+fragment auctioneer on Auctioneer {
+  address
+  bidIncrementDisclaimer
+  buyerRegNotesCaption
+  city
+  countryId
+  country
+  cRMID
+  email
+  fax
+  id
+  internetAddress
+  missingThumbnail
+  name
+  noMinimumCaption
+  phone
+  state
+  postalCode
+}

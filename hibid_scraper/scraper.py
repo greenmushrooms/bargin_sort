@@ -7,11 +7,21 @@ Adapted from: https://github.com/jkoelmel/texas_auctions_scraper
 HiBid uses Angular with Apollo GraphQL. The SSR response contains the
 Apollo state cache in a <script id="hibid-state"> tag, which we parse
 to extract lot data.
+
+Catalogue pages are the exception. Since HiBid's PWA 1.24.1 (first seen
+2026-09-30) a catalogue's SSR state carries the auction but no lotSearch —
+the lots arrive afterwards from the browser's own GraphQL call, so the page
+FlareSolverr hands back is skeleton tiles. Catalogue mode therefore asks the
+GraphQL endpoint directly, with HiBid's own LotSearch query
+(lot_search.graphql), through the same scraper VPN proxy.
 """
 
 import logging
 import time
+from pathlib import Path
 from typing import Iterator, Optional
+
+import requests
 
 import apollo
 from config import Config
@@ -24,6 +34,17 @@ HIBID_BASE_URL = "https://hibid.com"
 
 # Items per page (HiBid's default is 100, but we use smaller batches for stability)
 ITEMS_PER_PAGE = 100
+
+# Catalogue pages come from here rather than from the rendered page; see the
+# module docstring. The endpoint answers without a Cloudflare challenge, so a
+# plain request through the scraper's proxy is enough — no browser needed.
+HIBID_GRAPHQL_URL = f"{HIBID_BASE_URL}/graphql"
+LOT_SEARCH_QUERY = Path(__file__).with_name("lot_search.graphql").read_text()
+GRAPHQL_TIMEOUT_SECONDS = 60
+GRAPHQL_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/148.0 Safari/537.36"
+)
 
 # How many times the end-of-results stub must repeat before it is believed.
 END_OF_RESULTS_CONFIRMATIONS = 3
@@ -474,63 +495,101 @@ class HiBidScraper(PageFetcher):
         Returns the lots, [] when HiBid says there is nothing at this page, or
         None when the page could not be read — one page lost, not an ending.
 
-        [] is deliberately ambiguous here and resolved by the caller: the
-        183-byte stub means both "past the end" and "throttled", and only the
-        caller knows whether a lower page succeeded this pass.
+        Over GraphQL an empty page is unambiguous — HiBid answered, with no
+        results — unlike the 183-byte stub the rendered page used to give, which
+        meant both "past the end" and "throttled". The caller still decides
+        whether to believe it as the end, by whether a lower page banked.
         """
-        url = self._build_url(None, page)
-
         for attempt in range(1, CATALOG_PAGE_ATTEMPTS + 1):
-            # The retry budget has to cover the confirmation budget. fetch_page
-            # only returns its end-of-results stub after END_OF_RESULTS_
-            # CONFIRMATIONS repeats, so asking for fewer retries than that means
-            # the confirmations can never be spent: the stub is recognised every
-            # time, never believed, and the page comes back None. That is what
-            # retries=2 against 3 confirmations did — on 2026-08-22 every
-            # catalogue whose page count had shrunk failed outright, because an
-            # ending could only ever arrive dressed as a lost page.
-            html = self.fetch_page(url, retries=END_OF_RESULTS_CONFIRMATIONS)
+            results = self._lot_search(page)
+            if results is not None:
+                return self._lots_from_lot_search(results)
 
-            if html == "":
-                # Confirmed: three reads, a fresh browser each time, all of them
-                # the stub. Report it empty rather than lost. [] is what lets the
-                # caller apply the one test that separates a shrunken catalogue
-                # from a throttled one — whether a lower page ever banked.
-                logger.info(
-                    f"Page {page}: end-of-results stub confirmed "
-                    f"{END_OF_RESULTS_CONFIRMATIONS}x — reporting empty, not lost"
+            if attempt < CATALOG_PAGE_ATTEMPTS:
+                backoff = SHORT_PAGE_BACKOFF_SECONDS * attempt
+                logger.warning(
+                    f"Page {page} unreadable; backing off {backoff}s "
+                    f"({attempt}/{CATALOG_PAGE_ATTEMPTS})"
                 )
-                return []
-
-            if not html:
-                # HiBid throttles by degrading rather than erroring, so backing
-                # off matters more than retrying quickly.
-                if attempt < CATALOG_PAGE_ATTEMPTS:
-                    backoff = SHORT_PAGE_BACKOFF_SECONDS * attempt
-                    logger.warning(
-                        f"Page {page} unreadable; backing off {backoff}s "
-                        f"({attempt}/{CATALOG_PAGE_ATTEMPTS})"
-                    )
-                    time.sleep(backoff)
-                    self._rotate_flaresolverr_session()
-                continue
-
-            state = self._extract_apollo_state(html)
-            if not state:
-                continue
-
-            lots = self._extract_lots_from_apollo(state)
-            if lots:
-                return lots
-
-            # A page with a rendered state and no lots is either past the end
-            # or a throttled render. Only believe it after a retry.
-            if attempt >= CATALOG_PAGE_ATTEMPTS:
-                return []
-            time.sleep(SHORT_PAGE_BACKOFF_SECONDS * attempt)
-            self._rotate_flaresolverr_session()
+                time.sleep(backoff)
 
         return None
+
+    def _lot_search(self, page: int) -> Optional[list[dict]]:
+        """One LotSearch call for this auction's page, or None if it failed."""
+        proxy = self.config.flaresolverr_proxy
+        body = {
+            "operationName": "LotSearch",
+            "query": LOT_SEARCH_QUERY,
+            "variables": {
+                "auctionId": int(self.config.auction_id),
+                "pageNumber": page,
+                "pageLength": ITEMS_PER_PAGE,
+                # Open and closed alike, as the catalogue page listed them, and
+                # without bumping the auction's view counter on every scrape.
+                "countAsView": False,
+                "isArchive": False,
+            },
+        }
+        try:
+            response = requests.post(
+                HIBID_GRAPHQL_URL,
+                json=body,
+                headers={
+                    "User-Agent": GRAPHQL_USER_AGENT,
+                    "Origin": HIBID_BASE_URL,
+                    "Referer": f"{HIBID_BASE_URL}/catalog/{self.config.auction_id}",
+                },
+                proxies={"http": proxy, "https": proxy} if proxy else None,
+                timeout=GRAPHQL_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.warning(f"Page {page}: LotSearch request failed: {e}")
+            return None
+
+        # HiBid's client runs with errorPolicy "all", so partial data alongside
+        # errors is normal; only a response with no lotSearch at all is a loss.
+        search = (payload.get("data") or {}).get("lotSearch")
+        if not search:
+            logger.warning(f"Page {page}: LotSearch returned no data: "
+                           f"{str(payload.get('errors'))[:300]}")
+            return None
+        return (search.get("pagedResults") or {}).get("results") or []
+
+    def _lots_from_lot_search(self, results: list[dict]) -> list[dict]:
+        """
+        Reshape LotSearch results into what the Apollo path used to produce.
+
+        Bronze rows keep the shape silver reads: a Lot with lotState inline and
+        the auction under _resolved_auction, which _enrich_lot_data turns into
+        auction_data. The result's own auction copy lacks paymentInfo and the
+        notices, so it is laid over discovery's payload rather than replacing it.
+        """
+        lots = []
+        for result in results:
+            if not result:
+                continue
+            lot = dict(result)
+            lot["__typename"] = "Lot"
+            auction = lot.pop("auction", None) or {}
+
+            # Same guard as the Apollo path: we asked for one auction, so a lot
+            # carrying a different one is not ours.
+            auction_id = auction.get("id")
+            if auction_id and str(auction_id) != str(self.config.auction_id):
+                logger.warning(
+                    f"Lot {lot.get('id')} belongs to auction {auction_id}, not "
+                    f"{self.config.auction_id}; skipping"
+                )
+                continue
+
+            resolved = {**(self.config.auction_payload or {}), **auction}
+            if resolved:
+                lot["_resolved_auction"] = resolved
+            lots.append(lot)
+        return lots
 
     def scrape_category(self, category: Optional[str] = None) -> Iterator[tuple[str, dict]]:
         """
