@@ -18,12 +18,10 @@ GraphQL endpoint directly, with HiBid's own LotSearch query
 
 import logging
 import time
-from pathlib import Path
 from typing import Iterator, Optional
 
-import requests
-
 import apollo
+import hibid_graphql
 from config import Config
 from fetcher import PageFetcher, ScrapeStats
 
@@ -35,16 +33,9 @@ HIBID_BASE_URL = "https://hibid.com"
 # Items per page (HiBid's default is 100, but we use smaller batches for stability)
 ITEMS_PER_PAGE = 100
 
-# Catalogue pages come from here rather than from the rendered page; see the
-# module docstring. The endpoint answers without a Cloudflare challenge, so a
-# plain request through the scraper's proxy is enough — no browser needed.
-HIBID_GRAPHQL_URL = f"{HIBID_BASE_URL}/graphql"
-LOT_SEARCH_QUERY = Path(__file__).with_name("lot_search.graphql").read_text()
-GRAPHQL_TIMEOUT_SECONDS = 60
-GRAPHQL_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/148.0 Safari/537.36"
-)
+# Catalogue pages come from GraphQL rather than the rendered page; see the
+# module docstring and hibid_graphql.
+LOT_SEARCH_QUERY = hibid_graphql.load_query("lot_search.graphql")
 
 # How many times the end-of-results stub must repeat before it is believed.
 END_OF_RESULTS_CONFIRMATIONS = 3
@@ -517,11 +508,10 @@ class HiBidScraper(PageFetcher):
 
     def _lot_search(self, page: int) -> Optional[list[dict]]:
         """One LotSearch call for this auction's page, or None if it failed."""
-        proxy = self.config.flaresolverr_proxy
-        body = {
-            "operationName": "LotSearch",
-            "query": LOT_SEARCH_QUERY,
-            "variables": {
+        data = hibid_graphql.post(
+            "LotSearch",
+            LOT_SEARCH_QUERY,
+            {
                 "auctionId": int(self.config.auction_id),
                 "pageNumber": page,
                 "pageLength": ITEMS_PER_PAGE,
@@ -530,33 +520,12 @@ class HiBidScraper(PageFetcher):
                 "countAsView": False,
                 "isArchive": False,
             },
-        }
-        try:
-            response = requests.post(
-                HIBID_GRAPHQL_URL,
-                json=body,
-                headers={
-                    "User-Agent": GRAPHQL_USER_AGENT,
-                    "Origin": HIBID_BASE_URL,
-                    "Referer": f"{HIBID_BASE_URL}/catalog/{self.config.auction_id}",
-                },
-                proxies={"http": proxy, "https": proxy} if proxy else None,
-                timeout=GRAPHQL_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except (requests.RequestException, ValueError) as e:
-            logger.warning(f"Page {page}: LotSearch request failed: {e}")
+            proxy=self.config.flaresolverr_proxy,
+            referer=f"{HIBID_BASE_URL}/catalog/{self.config.auction_id}",
+        )
+        if data is None or not data.get("lotSearch"):
             return None
-
-        # HiBid's client runs with errorPolicy "all", so partial data alongside
-        # errors is normal; only a response with no lotSearch at all is a loss.
-        search = (payload.get("data") or {}).get("lotSearch")
-        if not search:
-            logger.warning(f"Page {page}: LotSearch returned no data: "
-                           f"{str(payload.get('errors'))[:300]}")
-            return None
-        return (search.get("pagedResults") or {}).get("results") or []
+        return (data["lotSearch"].get("pagedResults") or {}).get("results") or []
 
     def _lots_from_lot_search(self, results: list[dict]) -> list[dict]:
         """

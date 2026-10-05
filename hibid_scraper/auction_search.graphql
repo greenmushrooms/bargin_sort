@@ -1,0 +1,97 @@
+# HiBid's own AuctionSearch query, lifted verbatim from its PWA bundle
+# (cdn.hibid.com/cdn/pwa/1.24.1/main.*.js) with the AuctionHeader fragment it
+# spreads. AuctionHeader is the same field set the /auctions page's SSR state
+# used to carry, so stored payloads keep their shape.
+query AuctionSearch($searchText: String, $category: CategoryId, $lotType: AuctionLotFilter, $status: AuctionLotStatus, $pageNumber: Int, $pageLength: Int, $sortOrder: EventHeadSortOrder, $zip: String = null, $miles: Int = null, $shippingOffered: Boolean = false, $closingDate: DateTime = null, $countryName: String = null, $state: String = null, $eventIds: [Int!] = null) {
+  auctionSearch(
+    input: {searchText: $searchText, category: $category, filter: $lotType, status: $status, zip: $zip, miles: $miles, shippingOffered: $shippingOffered, closingDate: $closingDate, countryName: $countryName, state: $state, sortOrder: $sortOrder, eventIds: $eventIds}
+    pageNumber: $pageNumber
+    pageLength: $pageLength
+  ) {
+    pagedResults {
+      pageLength
+      pageNumber
+      totalCount
+      filteredCount
+      results {
+        matchinglotcount
+        matchingCategoryCounts {
+          category
+          count
+          featuredPicture {
+            fullSizeLocation
+            hdThumbnailLocation
+            thumbnailLocation
+            description
+            width
+            height
+          }
+        }
+        auction {
+          ...AuctionHeader
+        }
+      }
+    }
+  }
+}
+fragment AuctionHeader on Auction {
+  id
+  altBiddingUrl
+  altBiddingUrlCaption
+  auctioneer {
+    id
+    name
+    missingThumbnail
+  }
+  auctionOptions {
+    bidding
+    altBidding
+    catalog
+    liveCatalog
+    shippingType
+    preview
+    registration
+    webcast
+    useLotNumber
+    useSaleOrder
+  }
+  auctionState {
+    auctionStatus
+    isRegistered
+    openLotCount
+    timeToOpen
+  }
+  bidOpenDateTime
+  bidCloseDateTime
+  description
+  eventName
+  eventAddress
+  eventCity
+  eventState
+  eventZip
+  eventDateBegin
+  eventDateEnd
+  eventDateInfo
+  bidType
+  biddingNotice
+  auctionNotice
+  links {
+    description
+    id
+    type
+    url
+    videoId
+  }
+  lotCount
+  showBuyerPremium
+  sourceType
+  featuredPicture {
+    description
+    fullSizeLocation
+    height
+    hdThumbnailLocation
+    thumbnailLocation
+    width
+  }
+  distanceMiles
+}
