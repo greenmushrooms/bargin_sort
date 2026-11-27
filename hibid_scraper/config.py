@@ -121,6 +121,16 @@ class Config:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
 
+    # Wishlist vetting: before alerting, each match is judged by the local model
+    # (llm-queue topic wishlist_vet) — is it really the wanted item, and is it
+    # good value — so keyword junk (cases, parts, the wrong product) is dropped.
+    # The queue lives in its own database on the same server. Lots the model
+    # has not answered within the timeout (queue paused, GPU busy) are sent
+    # unvetted rather than held back, because the lots close.
+    wishlist_vet: bool = True
+    queue_db_name: str = "llm_queue"
+    wishlist_vet_timeout_s: int = 1500
+
     # Rate limiting
     request_delay_min: int = 2
     request_delay_max: int = 5
@@ -167,6 +177,9 @@ class Config:
             dbt_project_dir=os.getenv("DBT_PROJECT_DIR", "").strip(),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+            wishlist_vet=os.getenv("WISHLIST_VET", "true").strip().lower() not in ("0", "false", "no", "off"),
+            queue_db_name=os.getenv("QUEUE_DB_NAME", "llm_queue").strip(),
+            wishlist_vet_timeout_s=int(os.getenv("WISHLIST_VET_TIMEOUT_S", "1500")),
             request_delay_min=int(os.getenv("REQUEST_DELAY_MIN", "2")),
             request_delay_max=int(os.getenv("REQUEST_DELAY_MAX", "5")),
             log_level=os.getenv("LOG_LEVEL", "INFO"),

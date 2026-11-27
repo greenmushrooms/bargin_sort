@@ -25,9 +25,13 @@ is safe to create before the blocks exist:
 """
 
 import html
+import json
 import logging
 import sys
+import time
 from typing import Optional
+
+import psycopg2
 
 import requests
 from prefect import flow, task
@@ -92,9 +96,9 @@ WITH live AS (
   FROM live l
 )
 SELECT DISTINCT ON (w.slug, l.item_id)
-       w.slug, w.label, w.priority, w.max_bid_cad,
+       w.slug, w.label, w.priority, w.max_bid_cad, w.intent, w.notes,
        l.item_id, l.source, l.title, l.high_bid, l.min_bid, l.bid_count, l.km,
-       l.lot_url,
+       l.lot_url, left(l.descr, 700) AS descr,
        to_char(l.close_at AT TIME ZONE 'America/Toronto', 'Dy HH24:MI') AS closes
 FROM named l
 JOIN reference.wishlist w
@@ -132,6 +136,137 @@ def fetch_wishlist_matches(config: Config) -> list[dict]:
     return matches
 
 
+# ---------------------------------------------------------------------------
+# Vetting: the local model judges each match before it is announced.
+#
+# Keyword rules catch the product name but not the difference between a Sony
+# WH-1000XM5 and a replacement ear pad for one, or a working robot vacuum and a
+# box of its brushes. Those rows were most of the noise, so each match now goes
+# to the llm-queue `wishlist_vet` topic (gemma, same model as the email and job
+# topics) grouped by wishlist row, with the row's notes as the judging brief.
+# ---------------------------------------------------------------------------
+
+VET_TOPIC = "wishlist_vet"
+# Behind email (8), ahead of jobs (5): lots close the same day.
+VET_PRIORITY = 6
+VET_BATCH = 15
+VET_POLL_SECONDS = 10
+
+
+def _vet_inputs(rows: list[dict]) -> dict:
+    head = rows[0]
+    cap = head["max_bid_cad"]
+    lots = []
+    for i, m in enumerate(rows):
+        desc = " ".join(str(m.get("descr") or "").split())[:500]
+        lots.append(
+            f"[{i}] {m['title']}\n"
+            f"    entry bid {_money(m['min_bid'])}, current {_money(m['high_bid'])}, "
+            f"{m['bid_count'] if m['bid_count'] is not None else '?'} bids, {m['km']} km\n"
+            f"    description: {desc or '(none)'}"
+        )
+    return {
+        "wishlist": head["label"],
+        "intent": "to resell" if head.get("intent") == "resale" else "for his own use",
+        "cap": "no budget cap" if cap is None or float(cap) >= 99999 else f"max ${float(cap):,.0f} CAD",
+        "notes": head.get("notes") or "(none)",
+        "lots": "\n".join(lots),
+    }
+
+
+def _queue_conn(config: Config):
+    conn = psycopg2.connect(host=config.db_host, port=config.db_port, user=config.db_user,
+                            password=config.db_password, dbname=config.queue_db_name)
+    conn.autocommit = True
+    return conn
+
+
+@task(name="vet_wishlist_matches")
+def vet_matches(config: Config, matches: list[dict]) -> tuple[list[dict], list[dict]]:
+    """
+    Split matches into (send, skip) using the local model. Every match comes
+    back in one list or the other; a match the model did not answer in time is
+    sent, marked unvetted, rather than dropped.
+    """
+    if not matches:
+        return [], []
+    groups: dict[str, list[dict]] = {}
+    for m in matches:
+        groups.setdefault(m["slug"], []).append(m)
+    batches = [rows[i:i + VET_BATCH] for rows in groups.values() for i in range(0, len(rows), VET_BATCH)]
+
+    conn = _queue_conn(config)
+    try:
+        pending: dict[int, list[dict]] = {}
+        with conn.cursor() as cur:
+            for rows in batches:
+                cur.execute(
+                    "INSERT INTO llm_queue.tasks (topic, payload, priority) VALUES (%s, %s, %s) RETURNING id",
+                    (VET_TOPIC, json.dumps({"inputs": _vet_inputs(rows)}), VET_PRIORITY),
+                )
+                pending[cur.fetchone()[0]] = rows
+        logger.info(f"Vetting {len(matches)} matches in {len(pending)} queue tasks")
+
+        deadline = time.time() + config.wishlist_vet_timeout_s
+        results: dict[int, tuple[str, object]] = {}
+        while len(results) < len(pending) and time.time() < deadline:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, status, result FROM llm_queue.tasks "
+                            "WHERE id = ANY(%s) AND status IN ('done', 'failed')",
+                            (list(set(pending) - set(results)),))
+                for tid, status, result in cur.fetchall():
+                    results[tid] = (status, result)
+            if len(results) < len(pending):
+                time.sleep(VET_POLL_SECONDS)
+    finally:
+        conn.close()
+
+    send, skip = [], []
+    for tid, rows in pending.items():
+        status, result = results.get(tid, ("timeout", None))
+        verdicts = {}
+        if status == "done":
+            try:
+                data = result if isinstance(result, dict) else json.loads(result)
+                verdicts = {int(v["i"]): v for v in data.get("lots", [])}
+            except (TypeError, ValueError, KeyError) as e:
+                logger.warning(f"vet task {tid}: unusable result ({e})")
+        else:
+            logger.warning(f"vet task {tid}: {status}; sending its {len(rows)} lots unvetted")
+        for i, m in enumerate(rows):
+            v = verdicts.get(i)
+            if v is None:
+                send.append({**m, "vet": None})
+            elif v.get("keep"):
+                send.append({**m, "vet": v})
+            else:
+                skip.append({**m, "vet": v})
+    logger.info(f"Vetting kept {len(send)}, skipped {len(skip)}")
+    return send, skip
+
+
+def record_skipped(config: Config, skipped: list[dict]) -> None:
+    """Remember skipped lots so tomorrow's run does not ask about them again."""
+    if not skipped:
+        return
+    db = Database(config)
+    try:
+        db.connect()
+        with db.conn.cursor() as cursor:
+            cursor.executemany(
+                """
+                INSERT INTO raw.wishlist_alerts (item_id, slug, high_bid, verdict, reason, est_value_cad)
+                VALUES (%s, %s, %s, 'skipped', %s, %s)
+                ON CONFLICT (item_id, slug) DO NOTHING
+                """,
+                [(m["item_id"], m["slug"], m["high_bid"], (m["vet"] or {}).get("why"),
+                  (m["vet"] or {}).get("est_value_cad")) for m in skipped],
+            )
+        db.conn.commit()
+    finally:
+        db.close()
+
+
 def _money(value) -> str:
     """Format a bid the way the site does, dropping a pointless .00."""
     if value is None:
@@ -157,7 +292,15 @@ def _lot_block(match: dict) -> str:
     if match["closes"]:
         facts.append(f"closes {match['closes']}")
 
-    return f'• <a href="{url}">{title}</a>\n  <i>{" · ".join(facts)}</i>'
+    line = f'• <a href="{url}">{title}</a>\n  <i>{" · ".join(facts)}</i>'
+    vet = match.get("vet")
+    if vet:
+        est = vet.get("est_value_cad")
+        worth = f"worth ~{_money(est)} · " if est else ""
+        line += f"\n  🤖 {html.escape(worth + str(vet.get('why') or ''))}"
+    elif "vet" in match:
+        line += "\n  🤖 <i>not vetted (queue busy)</i>"
+    return line
 
 
 def format_alert_messages(matches: list[dict]) -> list[tuple[str, list[dict]]]:
@@ -314,11 +457,14 @@ def send_wishlist_alerts(config: Config, matches: list[dict], dry_run: bool) -> 
             with db.conn.cursor() as cursor:
                 cursor.executemany(
                     """
-                    INSERT INTO raw.wishlist_alerts (item_id, slug, high_bid)
-                    VALUES (%s, %s, %s)
+                    INSERT INTO raw.wishlist_alerts (item_id, slug, high_bid, verdict, reason, est_value_cad)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (item_id, slug) DO NOTHING
                     """,
-                    [(lot["item_id"], lot["slug"], lot["high_bid"]) for lot in lots],
+                    [(lot["item_id"], lot["slug"], lot["high_bid"],
+                      "sent" if lot.get("vet") else "sent_unvetted" if "vet" in lot else "sent",
+                      (lot.get("vet") or {}).get("why"), (lot.get("vet") or {}).get("est_value_cad"))
+                     for lot in lots],
                 )
             db.conn.commit()
             recorded += len(lots)
@@ -366,7 +512,15 @@ def notify_wishlist(dry_run: bool = False) -> dict:
         return {"skipped": "telegram not configured"}
 
     matches = fetch_wishlist_matches(config)
-    return send_wishlist_alerts(config, matches, dry_run=dry_run)
+    skipped: list[dict] = []
+    if config.wishlist_vet and matches:
+        matches, skipped = vet_matches(config, matches)
+        for m in skipped:
+            logger.info(f"Skipped [{m['slug']}] {m['title']} — {(m['vet'] or {}).get('why')}")
+        if not dry_run:
+            record_skipped(config, skipped)
+    result = send_wishlist_alerts(config, matches, dry_run=dry_run)
+    return {**result, "skipped_by_vet": len(skipped)}
 
 
 if __name__ == "__main__":
