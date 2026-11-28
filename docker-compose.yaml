@@ -39,12 +39,19 @@ services:
       - VPN_SERVICE_PROVIDER=private internet access
       - OPENVPN_USER=${VPN_USER}
       - OPENVPN_PASSWORD=${VPN_PASS}
-      # Local exit: the auctions are in the GTA, so a Toronto address keeps the
-      # traffic looking like what it is. "CA Ontario" is also a valid PIA region
-      # but its endpoints failed TLS negotiation repeatedly on two different
-      # servers while CA Montreal was up, so Toronto it is. No port forwarding —
-      # nothing here accepts inbound connections.
-      - SERVER_REGIONS=CA Toronto
+      # Montreal, not Toronto: from 2026-09-25 Cloudflare banned PIA's Toronto
+      # range for hibid.com (66.56.81.x, two different exits, both blocked),
+      # while the same request from the home IP passed. The exit city doesn't
+      # affect results — HiBid searches by the zip in the URL. "CA Ontario"
+      # endpoints failed TLS negotiation repeatedly when tried. No port
+      # forwarding — nothing here accepts inbound connections.
+      - SERVER_REGIONS=CA Montreal
+      # 2026-11-27: after a reboot every Montreal server gluetun picked
+      # (140.228.21.x, 140.228.24.x, 212.56.49.x, 37.120.205.x) timed out in
+      # TLS negotiation on UDP and TCP alike; 107.182.119.28 (the one gluetun-pia
+      # landed on) connects. Pinned to it — if this container goes unhealthy
+      # again, drop the pin first and see whether the pool has recovered.
+      - VPN_ENDPOINT_IP=107.182.119.28
       - VPN_PORT_FORWARDING=off
       # The HTTP proxy is the whole point of this container.
       - HTTPPROXY=on

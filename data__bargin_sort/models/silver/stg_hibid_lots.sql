@@ -27,11 +27,22 @@
 with completed_runs as (
 
     select sys_run_name, zip_code, radius_miles
-    from {{ source('raw', 'scrape_runs') }}
+    from {{ source('raw', 'scrape_runs') }} sr
     where source = 'hibid'
       and status = 'completed'
     {% if target_run %}
       and sys_run_name = {{ dbt.string_literal(target_run) }}
+    {% elif is_incremental() %}
+      -- Catch-up: runs not yet in silver. Decided here, on the few thousand
+      -- run rows, and with NOT EXISTS: the old `r.sys_run_name not in (select
+      -- sys_run_name from this)` over every raw row could not become an
+      -- anti-join (NOT IN's null semantics), outgrew work_mem as silver grew,
+      -- and fell back to a per-row scan that ran 12 h on 2026-11-21 while
+      -- holding locks that hung every later scrape.
+      and not exists (
+          select 1 from {{ this }} t
+          where t.sys_run_name = sr.sys_run_name
+      )
     {% endif %}
 
 ),
@@ -42,10 +53,6 @@ source as (
     select r.*, c.zip_code, c.radius_miles
     from {{ source('raw', 'hibid') }} r
     inner join completed_runs c on c.sys_run_name = r.sys_run_name
-
-    {% if is_incremental() and not target_run %}
-    where r.sys_run_name not in (select sys_run_name from {{ this }})
-    {% endif %}
 
 ),
 
@@ -91,6 +98,30 @@ renamed as (
         raw_json -> 'lotState' ->> 'timeLeft'                      as time_left,
         {{ safe_numeric("raw_json -> 'lotState' ->> 'timeLeftSeconds'") }}
                                                                    as time_left_seconds,
+        -- The lot's own close, which is later than the auction's: HiBid
+        -- starts closing an auction at its bidCloseDateTime and then closes
+        -- lots one after another, so an Aqara sensor in an auction "closing"
+        -- at 19:00 was still open until 21:37. timeLeftTitle carries it as
+        -- "Internet Bidding closes at: 9/26/2026 9:37:00 PM EST" (or "closed
+        -- at" once done). The zone suffix is a label, not an offset: the
+        -- time is local wall-clock in that region, "EST" included in
+        -- September, verified against timeLeftSeconds on a live lot.
+        -- Re-read every scrape, so a soft-close extension moves it too.
+        (
+            to_timestamp(
+                substring(raw_json -> 'lotState' ->> 'timeLeftTitle'
+                          from 'clos(?:es|ed) at: (\d{1,2}/\d{1,2}/\d{4} \d{1,2}:\d{2}:\d{2} [AP]M)'),
+                'FMMM/FMDD/YYYY FMHH12:MI:SS AM'
+            )::timestamp
+            at time zone case substring(raw_json -> 'lotState' ->> 'timeLeftTitle'
+                                        from ' ([A-Z]{3})\s*$')
+                when 'AST' then 'America/Halifax'
+                when 'CST' then 'America/Winnipeg'
+                when 'MST' then 'America/Edmonton'
+                when 'PST' then 'America/Vancouver'
+                else 'America/Toronto'
+            end
+        )                                                          as lot_close_at,
 
         -- Free text in practice (" x 2"), so keep both readings.
         raw_json ->> 'bidQuantity'                      as bid_quantity_raw,

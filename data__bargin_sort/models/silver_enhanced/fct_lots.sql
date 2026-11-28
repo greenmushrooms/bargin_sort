@@ -53,9 +53,12 @@ with hibid_lots as (
         a.event_state,
         a.event_country_code,
         a.event_postal_key,
-        -- When bidding closes, in preference order, because the three
-        -- available answers are not equally trustworthy:
+        -- When bidding closes, in preference order, because the available
+        -- answers are not equally trustworthy:
         --
+        --  0. the lot's own close from lotState. Auctions close lots in
+        --     sequence, so every auction-level time below is the moment the
+        --     FIRST lot closes and runs hours early for the rest.
         --  1. the dedicated auction scrape. HiBid extends auctions, and this
         --     is the only source that sees it -- auction 770516 moved from
         --     Aug 24 to Aug 25 and only this column followed.
@@ -68,6 +71,7 @@ with hibid_lots as (
         -- Reading 3 as UTC is what hid live lots and made "has this closed"
         -- wrong by up to 46 hours. All three are Toronto-local at source.
         coalesce(
+            l.lot_close_at,
             (h.bid_close_local at time zone 'America/Toronto'),
             a.bid_close_at,
             a.event_ends_at

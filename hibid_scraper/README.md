@@ -107,10 +107,17 @@ and reuses it across pages, destroying it on exit. HiBid sometimes serves a page
 before its Apollo state has rendered, most often on a session's first request;
 those responses are detected and retried.
 
-Running in Docker, FlareSolverr must share a network with the scraper:
+Running in Docker, FlareSolverr must share a network with the scraper. This is
+now declared in the media_aggregatarr compose file -- `flaresolverr` lists both
+`default` and `project-hub-network` -- so no manual step is needed.
+
+It used to be a manual connect, which did not survive the container being
+recreated. If FlareSolverr ever stops resolving, check the attachment before
+anything else:
 
 ```bash
-docker network connect project-hub-network flaresolverr
+docker inspect flaresolverr --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+# expected: media_aggregatarr_default project-hub-network
 ```
 
 ## Installation
