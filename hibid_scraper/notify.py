@@ -24,6 +24,7 @@ is safe to create before the blocks exist:
     TELEGRAM_CHAT_ID     bargin-sort--telegram-chat-id
 """
 
+import base64
 import html
 import json
 import logging
@@ -39,6 +40,7 @@ from psycopg2.extras import RealDictCursor
 
 from config import Config
 from database import Database
+import hibid_graphql
 
 # Telegram rejects anything over 4096 characters. Messages are assembled to sit
 # under this instead, leaving room for the header that gets prepended to the
@@ -81,11 +83,17 @@ WITH live AS (
   SELECT f.item_id, f.source, f.title, f.high_bid, f.min_bid, f.bid_count,
          f.lot_url, round(f.distance_km) AS km,
          coalesce(m.close_at, f.event_ends_at) AS close_at,
-         coalesce((SELECT h.raw_json ->> 'description' FROM raw.hibid h
-                    WHERE h.item_id = f.item_id
-                    ORDER BY h.scraped_at DESC LIMIT 1), '') AS descr
+         coalesce(h.raw_json ->> 'description', '') AS descr,
+         -- One photo per lot for the model to look at, and for the digest page.
+         coalesce(h.raw_json -> 'featuredPicture' ->> 'hdThumbnailLocation',
+                  (SELECT p.raw_json ->> 'image_url' FROM raw.police_auctions p
+                    WHERE f.source = 'police' AND p.item_id = f.item_id
+                    ORDER BY p.scraped_at DESC LIMIT 1)) AS image_url
   FROM silver_enhanced.fct_lots f
   LEFT JOIN silver_enhanced.auction_manifest m ON m.auction_id = f.auction_id
+  LEFT JOIN LATERAL (SELECT hh.raw_json FROM raw.hibid hh
+                      WHERE f.source = 'hibid' AND hh.item_id = f.item_id
+                      ORDER BY hh.scraped_at DESC LIMIT 1) h ON true
   WHERE f.recency_rank = 1
     AND coalesce(m.close_at, f.event_ends_at) > now()
     AND f.lot_status = 'OPEN'
@@ -98,7 +106,7 @@ WITH live AS (
 SELECT DISTINCT ON (w.slug, l.item_id)
        w.slug, w.label, w.priority, w.max_bid_cad, w.intent, w.notes,
        l.item_id, l.source, l.title, l.high_bid, l.min_bid, l.bid_count, l.km,
-       l.lot_url, left(l.descr, 700) AS descr,
+       l.lot_url, left(l.descr, 700) AS descr, l.image_url,
        to_char(l.close_at AT TIME ZONE 'America/Toronto', 'Dy HH24:MI') AS closes
 FROM named l
 JOIN reference.wishlist w
@@ -109,22 +117,23 @@ JOIN reference.wishlist w
 -- the cap. A lot already bid past the cap is not an opportunity, and alerting
 -- on it would train the reader to skim.
 WHERE coalesce(l.min_bid, l.high_bid, 0) <= w.max_bid_cad
-  AND NOT EXISTS (
+  AND (%(include_seen)s OR NOT EXISTS (
         SELECT 1 FROM raw.wishlist_alerts a
         WHERE a.item_id = l.item_id AND a.slug = w.slug
-      )
+      ))
 ORDER BY w.slug, l.item_id, l.close_at
 """
 
 
 @task(name="fetch_wishlist_matches")
-def fetch_wishlist_matches(config: Config) -> list[dict]:
-    """Live wishlist matches within budget that have not been announced yet."""
+def fetch_wishlist_matches(config: Config, include_seen: bool = False) -> list[dict]:
+    """Live wishlist matches within budget that have not been announced yet
+    (include_seen: already-announced ones too, for a dry-run preview)."""
     db = Database(config)
     try:
         db.connect()
         with db.conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            cursor.execute(WISHLIST_MATCH_SQL)
+            cursor.execute(WISHLIST_MATCH_SQL, {"include_seen": include_seen})
             matches = [dict(row) for row in cursor.fetchall()]
     finally:
         db.close()
@@ -149,29 +158,56 @@ def fetch_wishlist_matches(config: Config) -> list[dict]:
 VET_TOPIC = "wishlist_vet"
 # Behind email (8), ahead of jobs (5): lots close the same day.
 VET_PRIORITY = 6
-VET_BATCH = 15
+# Smaller than the text-only 15: each lot now carries a photo (~260 tokens to
+# gemma), and num_ctx has to stay at job_eval's 12288 or ollama reloads.
+VET_BATCH = 8
+PHOTO_TIMEOUT_SECONDS = 15
 VET_POLL_SECONDS = 10
 
 
-def _vet_inputs(rows: list[dict]) -> dict:
+def _photo(url: Optional[str]) -> Optional[str]:
+    """The lot's photo as base64, or None. HiBid's CDN (Cloudflare) answers 403
+    to a bare "Mozilla/5.0"; it serves the scraper's own user agent, the same
+    one the GraphQL calls use. JPEG asked for, since it otherwise sends WebP."""
+    if not url:
+        return None
+    try:
+        r = requests.get(url, timeout=PHOTO_TIMEOUT_SECONDS, headers={
+            "User-Agent": hibid_graphql.USER_AGENT, "Referer": "https://hibid.com/",
+            "Accept": "image/jpeg,image/png;q=0.9,*/*;q=0.5"})
+    except requests.RequestException:
+        return None
+    if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
+        return None
+    return base64.b64encode(r.content).decode()
+
+
+def _vet_payload(rows: list[dict]) -> dict:
+    """Prompt inputs plus the photos, in lot order. Each lot says which photo is
+    its own, since a lot without one would otherwise shift every later pairing."""
     head = rows[0]
     cap = head["max_bid_cad"]
-    lots = []
+    lots, images = [], []
     for i, m in enumerate(rows):
         desc = " ".join(str(m.get("descr") or "").split())[:500]
+        img = _photo(m.get("image_url"))
+        if img:
+            images.append(img)
+        photo = f"photo #{len(images)}" if img else "no photo"
         lots.append(
-            f"[{i}] {m['title']}\n"
+            f"[{i}] {m['title']}  ({photo})\n"
             f"    entry bid {_money(m['min_bid'])}, current {_money(m['high_bid'])}, "
             f"{m['bid_count'] if m['bid_count'] is not None else '?'} bids, {m['km']} km\n"
             f"    description: {desc or '(none)'}"
         )
-    return {
+    inputs = {
         "wishlist": head["label"],
         "intent": "to resell" if head.get("intent") == "resale" else "for his own use",
         "cap": "no budget cap" if cap is None or float(cap) >= 99999 else f"max ${float(cap):,.0f} CAD",
         "notes": head.get("notes") or "(none)",
         "lots": "\n".join(lots),
     }
+    return {"inputs": inputs, **({"images": images} if images else {})}
 
 
 def _queue_conn(config: Config):
@@ -202,7 +238,7 @@ def vet_matches(config: Config, matches: list[dict]) -> tuple[list[dict], list[d
             for rows in batches:
                 cur.execute(
                     "INSERT INTO llm_queue.tasks (topic, payload, priority) VALUES (%s, %s, %s) RETURNING id",
-                    (VET_TOPIC, json.dumps({"inputs": _vet_inputs(rows)}), VET_PRIORITY),
+                    (VET_TOPIC, json.dumps(_vet_payload(rows)), VET_PRIORITY),
                 )
                 pending[cur.fetchone()[0]] = rows
         logger.info(f"Vetting {len(matches)} matches in {len(pending)} queue tasks")
@@ -245,6 +281,34 @@ def vet_matches(config: Config, matches: list[dict]) -> tuple[list[dict], list[d
     return send, skip
 
 
+def rank_and_cap(config: Config, send: list[dict], skip: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Keep lots scoring >= wishlist_min_score, best first. No count cap: the
+    score is the filter, and the digest page shows every pick (the Telegram
+    message only previews the top few). Unvetted lots (model did not answer)
+    ride along after the vetted ones, since nothing is known against them."""
+    vetted = sorted((m for m in send if m.get("vet")), key=lambda m: -int(m["vet"].get("score") or 0))
+    unvetted = [m for m in send if not m.get("vet")]
+    top, rest = [], []
+    for m in vetted:
+        (top if int(m["vet"].get("score") or 0) >= config.wishlist_min_score else rest).append(m)
+    logger.info(f"Ranking: {len(top)} picks (score >= {config.wishlist_min_score}), "
+                f"holding back {len(rest)}, unvetted {len(unvetted)}")
+    return top + unvetted, skip + rest
+
+
+def _alert_row(m: dict, verdict: str) -> tuple:
+    vet = m.get("vet") or {}
+    return (m["item_id"], m["slug"], m["high_bid"], verdict, vet.get("why"), vet.get("est_value_cad"),
+            vet.get("score"), m.get("image_url"))
+
+
+ALERT_INSERT = """
+    INSERT INTO raw.wishlist_alerts (item_id, slug, high_bid, verdict, reason, est_value_cad, score, image_url)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (item_id, slug) DO NOTHING
+"""
+
+
 def record_skipped(config: Config, skipped: list[dict]) -> None:
     """Remember skipped lots so tomorrow's run does not ask about them again."""
     if not skipped:
@@ -253,15 +317,7 @@ def record_skipped(config: Config, skipped: list[dict]) -> None:
     try:
         db.connect()
         with db.conn.cursor() as cursor:
-            cursor.executemany(
-                """
-                INSERT INTO raw.wishlist_alerts (item_id, slug, high_bid, verdict, reason, est_value_cad)
-                VALUES (%s, %s, %s, 'skipped', %s, %s)
-                ON CONFLICT (item_id, slug) DO NOTHING
-                """,
-                [(m["item_id"], m["slug"], m["high_bid"], (m["vet"] or {}).get("why"),
-                  (m["vet"] or {}).get("est_value_cad")) for m in skipped],
-            )
+            cursor.executemany(ALERT_INSERT, [_alert_row(m, "skipped") for m in skipped])
         db.conn.commit()
     finally:
         db.close()
@@ -381,6 +437,31 @@ def format_alert_messages(matches: list[dict]) -> list[tuple[str, list[dict]]]:
     return messages
 
 
+def format_digest_message(config: Config, matches: list[dict]) -> list[tuple[str, list[dict]]]:
+    """Vetted runs: ONE message — a count, the top few picks, and a link to the
+    digest page that lists them all with photos and live bids. One message a
+    morning instead of a lot-by-lot feed is the point."""
+    if not matches:
+        return []
+    url = html.escape(config.wishlist_page_url, quote=True)
+    # The bare URL, not an <a> label: Telegram drops links to hosts without a
+    # TLD, and an IP shown as text is linkified on the phone (home VPN).
+    lines = [f'\U0001f3f7\ufe0f <b>{len(matches)} pick{"s" if len(matches) != 1 else ""} today</b>\n{url}']
+    for m in matches[:config.wishlist_digest_lines]:
+        vet = m.get("vet") or {}
+        title = html.escape(str(m["title"] or "").strip())[:60]
+        lot = html.escape(str(m["lot_url"] or ""), quote=True)
+        score = f"<b>{vet['score']}</b> " if vet.get("score") else "· "
+        entry = m["min_bid"] if m["min_bid"] is not None else m["high_bid"]
+        est = f" → ~{_money(vet['est_value_cad'])}" if vet.get("est_value_cad") else ""
+        when = f" · {m['closes']}" if m.get("closes") else ""
+        lines.append(f'{score}<a href="{lot}">{title}</a> {_money(entry)}{est}{when}')
+    more = len(matches) - config.wishlist_digest_lines
+    if more > 0:
+        lines.append(f"<i>+{more} more on the list</i>")
+    return [("\n".join(lines), matches)]
+
+
 def send_telegram_message(text: str, bot_token: str, chat_id: str) -> bool:
     """Send one message. Returns whether Telegram accepted it."""
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -419,7 +500,8 @@ def send_wishlist_alerts(config: Config, matches: list[dict], dry_run: bool) -> 
     Recording follows the send, per chunk, so a Bot API failure costs a repeat
     tomorrow rather than silence forever.
     """
-    messages = format_alert_messages(matches)
+    vetted_run = any("vet" in m for m in matches)
+    messages = format_digest_message(config, matches) if vetted_run else format_alert_messages(matches)
     if not messages:
         logger.info("No new wishlist matches — nothing to send")
         return {"matches": 0, "messages": 0, "sent": 0, "recorded": 0, "dry_run": dry_run}
@@ -455,17 +537,9 @@ def send_wishlist_alerts(config: Config, matches: list[dict], dry_run: bool) -> 
             sent += 1
 
             with db.conn.cursor() as cursor:
-                cursor.executemany(
-                    """
-                    INSERT INTO raw.wishlist_alerts (item_id, slug, high_bid, verdict, reason, est_value_cad)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (item_id, slug) DO NOTHING
-                    """,
-                    [(lot["item_id"], lot["slug"], lot["high_bid"],
-                      "sent" if lot.get("vet") else "sent_unvetted" if "vet" in lot else "sent",
-                      (lot.get("vet") or {}).get("why"), (lot.get("vet") or {}).get("est_value_cad"))
-                     for lot in lots],
-                )
+                cursor.executemany(ALERT_INSERT, [
+                    _alert_row(lot, "sent" if lot.get("vet") else "sent_unvetted" if "vet" in lot else "sent")
+                    for lot in lots])
             db.conn.commit()
             recorded += len(lots)
     finally:
@@ -490,13 +564,15 @@ def send_wishlist_alerts(config: Config, matches: list[dict], dry_run: bool) -> 
 
 
 @flow(name="notify_wishlist")
-def notify_wishlist(dry_run: bool = False) -> dict:
+def notify_wishlist(dry_run: bool = False, preview_file: Optional[str] = None) -> dict:
     """
     Send new wishlist matches to Telegram.
 
     `dry_run` formats and logs the messages without sending or recording them,
     which is how a new wishlist row should be checked before it is trusted with
-    a schedule.
+    a schedule. `preview_file` (dry runs only) re-judges already-announced live
+    lots too and writes the picks and held-back lots there as JSON, which the
+    digest page renders with ?preview=1.
     """
     setup_logging()
 
@@ -511,17 +587,30 @@ def notify_wishlist(dry_run: bool = False) -> dict:
         )
         return {"skipped": "telegram not configured"}
 
-    matches = fetch_wishlist_matches(config)
+    preview = bool(dry_run and preview_file)
+    matches = fetch_wishlist_matches(config, include_seen=preview)
     skipped: list[dict] = []
     if config.wishlist_vet and matches:
         matches, skipped = vet_matches(config, matches)
+        matches, skipped = rank_and_cap(config, matches, skipped)
         for m in skipped:
             logger.info(f"Skipped [{m['slug']}] {m['title']} — {(m['vet'] or {}).get('why')}")
         if not dry_run:
             record_skipped(config, skipped)
+    if preview:
+        def row(m, verdict):
+            return {**{k: m.get(k) for k in ("item_id", "slug", "label", "source", "title", "lot_url", "high_bid",
+                                              "min_bid", "image_url")},
+                    "verdict": verdict, "score": (m.get("vet") or {}).get("score"),
+                    "reason": (m.get("vet") or {}).get("why"),
+                    "est_value_cad": (m.get("vet") or {}).get("est_value_cad")}
+        with open(preview_file, "w") as f:
+            json.dump([row(m, "sent") for m in matches] + [row(m, "skipped") for m in skipped], f, default=str)
+        logger.info(f"Preview written to {preview_file}")
     result = send_wishlist_alerts(config, matches, dry_run=dry_run)
     return {**result, "skipped_by_vet": len(skipped)}
 
 
 if __name__ == "__main__":
-    notify_wishlist(dry_run="--dry-run" in sys.argv)
+    pf = sys.argv[sys.argv.index("--preview") + 1] if "--preview" in sys.argv else None
+    notify_wishlist(dry_run="--dry-run" in sys.argv or pf is not None, preview_file=pf)

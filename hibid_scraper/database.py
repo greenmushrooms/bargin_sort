@@ -41,6 +41,9 @@ DDL_FILES = (
     "009_catalog_page_attempts.sql",
     "010_catalog_end_page.sql",
     "011_wishlist_alerts.sql",
+    "012_restore_items.sql",
+    "013_wishlist_vet.sql",
+    "014_wishlist_digest.sql",
 )
 
 # Rows buffered before a write. A full scrape is ~30k rows and committing each

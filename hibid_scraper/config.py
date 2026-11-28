@@ -130,6 +130,14 @@ class Config:
     wishlist_vet: bool = True
     queue_db_name: str = "llm_queue"
     wishlist_vet_timeout_s: int = 1500
+    # Information density: of the lots the model keeps, only those scoring at
+    # least this (1-10) become picks. The rest are recorded as skipped with
+    # their score, so nothing is asked twice. The morning Telegram message
+    # previews the top `wishlist_digest_lines` picks and links to the page that
+    # lists them all (board server, reachable on the home network / VPN).
+    wishlist_min_score: int = 7
+    wishlist_digest_lines: int = 5
+    wishlist_page_url: str = "http://192.168.1.42:8797/today"
 
     # Rate limiting
     request_delay_min: int = 2
@@ -180,6 +188,9 @@ class Config:
             wishlist_vet=os.getenv("WISHLIST_VET", "true").strip().lower() not in ("0", "false", "no", "off"),
             queue_db_name=os.getenv("QUEUE_DB_NAME", "llm_queue").strip(),
             wishlist_vet_timeout_s=int(os.getenv("WISHLIST_VET_TIMEOUT_S", "1500")),
+            wishlist_min_score=int(os.getenv("WISHLIST_MIN_SCORE", "7")),
+            wishlist_digest_lines=int(os.getenv("WISHLIST_DIGEST_LINES", "5")),
+            wishlist_page_url=os.getenv("WISHLIST_PAGE_URL", "http://192.168.1.42:8797/today").strip(),
             request_delay_min=int(os.getenv("REQUEST_DELAY_MIN", "2")),
             request_delay_max=int(os.getenv("REQUEST_DELAY_MAX", "5")),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
