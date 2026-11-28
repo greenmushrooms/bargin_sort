@@ -121,8 +121,8 @@ deployments:
           # Route the scraper's own loggers into Prefect's run logs; without
           # this they go to container stdout and a failed run is undiagnosable.
           PREFECT_LOGGING_EXTRA_LOGGERS: "scraper,database,transform,main,maintenance"
-          # Cloudflare fallback. Requires flaresolverr on project-hub-network:
-          #   docker network connect project-hub-network flaresolverr
+          # Cloudflare fallback. Requires flaresolverr on project-hub-network;
+          # declared in media_aggregatarr's compose (no manual connect needed).
           FLARESOLVERR_URL: "http://flaresolverr:8191/v1"
           DB_HOST: "{{ prefect.blocks.secret.bargin-sort--database-host }}"
           DB_PORT: "{{ prefect.blocks.secret.bargin-sort--database-port }}"
@@ -153,8 +153,8 @@ deployments:
           # Route the scraper's own loggers into Prefect's run logs; without
           # this they go to container stdout and a failed run is undiagnosable.
           PREFECT_LOGGING_EXTRA_LOGGERS: "scraper,database,transform,main,maintenance"
-          # Cloudflare fallback. Requires flaresolverr on project-hub-network:
-          #   docker network connect project-hub-network flaresolverr
+          # Cloudflare fallback. Requires flaresolverr on project-hub-network;
+          # declared in media_aggregatarr's compose (no manual connect needed).
           FLARESOLVERR_URL: "http://flaresolverr:8191/v1"
           DB_HOST: "{{ prefect.blocks.secret.bargin-sort--database-host }}"
           DB_PORT: "{{ prefect.blocks.secret.bargin-sort--database-port }}"
@@ -201,6 +201,42 @@ deployments:
           # closes this evening — and sharing a chat means muting one mutes the
           # other. Both blocks must exist before `prefect deploy`, or the
           # template resolves to nothing and the flow skips every morning.
+          TELEGRAM_BOT_TOKEN: "{{ prefect.blocks.secret.bargin-sort--telegram-bot-token }}"
+          TELEGRAM_CHAT_ID: "{{ prefect.blocks.secret.bargin-sort--telegram-chat-id }}"
+
+  - name: restore-watch-deployment
+    entrypoint: restore.py:restore_watch
+    # Habitat ReStore GTA is fixed-price stock that sits until someone buys it,
+    # so there is no close time to race; a few checks a day is plenty. Every
+    # three hours across the daytime, on the half hour to stay clear of the
+    # :00 pile-up of other deployments.
+    #
+    # ~25 searches a run at 7s apart, about three minutes. Slow on purpose:
+    # the shop already refuses products.json outright.
+    schedules:
+      - cron: "30 8-20/3 * * *"
+        timezone: "America/Toronto"
+    parameters:
+      # dry_run searches and stores but sends nothing. baseline marks what is
+      # currently found as already announced — run once with it true when
+      # first starting the watch so today's stock is not announced as new.
+      dry_run: false
+      baseline: false
+    work_pool:
+      name: dev-pool-docker
+      job_variables:
+        # Own tag, not :latest, so building this did not replace the image every
+        # other deployment runs.
+        image: integration-bargin-sort:restore
+        networks:
+          - project-hub-network
+        env:
+          PREFECT_LOGGING_EXTRA_LOGGERS: "database,notify,restore"
+          DB_HOST: "{{ prefect.blocks.secret.bargin-sort--database-host }}"
+          DB_PORT: "{{ prefect.blocks.secret.bargin-sort--database-port }}"
+          DB_USER: "{{ prefect.blocks.secret.bargin-sort--database-user }}"
+          DB_PASSWORD: "{{ prefect.blocks.secret.bargin-sort--database-password }}"
+          DB_NAME: "{{ prefect.blocks.secret.bargin-sort--database-name }}"
           TELEGRAM_BOT_TOKEN: "{{ prefect.blocks.secret.bargin-sort--telegram-bot-token }}"
           TELEGRAM_CHAT_ID: "{{ prefect.blocks.secret.bargin-sort--telegram-chat-id }}"
 
